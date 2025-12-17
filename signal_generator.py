@@ -1,0 +1,159 @@
+#sinal_generator.py
+
+import logging
+import pandas as pd
+
+logger = logging.getLogger("signals")
+logger.setLevel(logging.INFO)
+
+# --- Adaptive BUY helper ---
+def evaluate_buy_signal(latest, prev, df, time_now, use_sma=True, use_bbands=True, use_strict_logic=True):
+    score = 0
+    reasons = []
+
+    # --- Indicators ---
+    rsi = latest.get('rsi') or latest.get('RSI')
+    prev_rsi = prev.get('rsi') or prev.get('RSI')
+    macd = latest.get('macd') or latest.get('MACD')
+    macd_signal = latest.get('macd_signal') or latest.get('MACD_signal')
+    close = latest.get('close') or latest.get('Close')
+    ema = latest.get('ema') or latest.get('EMA')
+    sma = latest.get('sma') or latest.get('SMA')
+    bb_upper = latest.get('bb_upper') or latest.get('BB_upper')
+    bb_lower = latest.get('bb_lower') or latest.get('BB_lower')
+    atr = latest.get('atr') or latest.get('ATR')
+    adx = latest.get('adx') or latest.get('ADX')
+
+    # --- Adaptive RSI threshold based on regime ---
+    rsi_threshold = 40 if (adx is not None and adx > 25) else 30
+
+    # --- RSI confirmation (stronger weight) ---
+    if rsi is not None and prev_rsi is not None:
+        if rsi > rsi_threshold and rsi > prev_rsi:
+            score += 2
+            reasons.append("RSI rising above regime threshold")
+
+    # --- MACD confirmation ---
+    if macd is not None and macd_signal is not None:
+        if macd > macd_signal:
+            score += 1
+            reasons.append("MACD crossover bullish")
+        prev_macd = prev.get('macd') or prev.get('MACD') or macd
+        if (macd - macd_signal) > 0 and macd > prev_macd:
+            score += 1
+            reasons.append("MACD histogram positive & slope up")
+
+    # --- Price action guard ---
+    prev_close = prev.get('close') or prev.get('Close')
+    if close is not None and prev_close is not None:
+        if close > prev_close:
+            score += 1
+            reasons.append("Bullish candle (close > prev close)")
+
+    # --- Trend filters ---
+    if ema is not None and close is not None and close > ema:
+        score += 1
+        reasons.append("Close > EMA")
+    if use_sma and sma is not None and close is not None and close > sma:
+        score += 1
+        reasons.append("Close > SMA")
+
+    # --- Bollinger adaptive filter ---
+    if use_bbands and bb_lower is not None and close is not None:
+        band_distance = (close - bb_lower) / close
+        if band_distance < 0.02:  # within 2% of lower band
+            score += 1
+            reasons.append("Near lower Bollinger band")
+
+    # --- Volatility guard (ATR relative to its mean) ---
+    if atr is not None and 'atr' in df.columns:
+        avg_atr = df['atr'].rolling(14).mean().iloc[-1]
+        if pd.notnull(avg_atr) and atr < 1.5 * avg_atr:
+            score += 1
+            reasons.append("ATR within normal range")
+
+    # --- Adaptive threshold (time-of-day + strict mode) ---
+    required = 4 if use_strict_logic else 3
+    if time_now < pd.to_datetime("10:30").time():
+        required += 1  # stricter in noisy morning session
+
+    logger.info(f"🧮 BUY score={score}, required={required}, reasons={reasons}")
+    if score >= required:
+        logger.info("✅ BUY signal triggered")
+        return "BUY"
+    return None
+
+
+# --- Legacy + Adaptive Signal Generator ---
+def generate_signal(df, use_sma=True, use_bbands=True, use_strict_logic=True):
+    logger.info(f"🔍 generate_signal called with {len(df)} rows")
+
+    if df.empty or df.isnull().any(axis=1).iloc[-1]:
+        logger.warning("⚠️ Latest row has missing values, skipping signal generation.")
+        return None
+
+    latest = df.iloc[-1]
+    prev = df.iloc[-2] if len(df) > 1 else latest
+
+    # Log all indicator values
+    logger.info(f"📊 Latest indicators: {latest.to_dict()}")
+
+    rsi = latest.get('rsi') or latest.get('RSI')
+    prev_rsi = prev.get('rsi') or prev.get('RSI')
+    macd = latest.get('macd') or latest.get('MACD')
+    macd_signal = latest.get('macd_signal') or latest.get('MACD_signal')
+    close = latest.get('close') or latest.get('Close')
+    ema = latest.get('ema') or latest.get('EMA')
+    sma = latest.get('sma') or latest.get('SMA')
+    bb_upper = latest.get('bb_upper') or latest.get('BB_upper')
+    bb_lower = latest.get('bb_lower') or latest.get('BB_lower')
+
+    logger.info(f"🔍 RSI={rsi}, prev_RSI={prev_rsi}, MACD={macd}, MACD_signal={macd_signal}, Close={close}, EMA={ema}, SMA={sma}, BB_upper={bb_upper}, BB_lower={bb_lower}")
+
+    # Time filter
+    time_now = pd.Timestamp.now().time()
+    if time_now < pd.to_datetime("09:20").time() or time_now > pd.to_datetime("15:30").time():
+        logger.info("⏱️ Outside trading window, skipping signal.")
+        return None
+
+    if rsi is None or close is None:
+        logger.info("❌ Missing RSI/Close, no signal.")
+        return None
+
+    if 40 <= rsi <= 60:
+        logger.info("⚠️ RSI neutral zone, no signal.")
+        return None
+
+    # --- BUY: adaptive scoring ---
+    buy_signal = evaluate_buy_signal(
+        latest=latest,
+        prev=prev,
+        df=df,
+        time_now=time_now,
+        use_sma=use_sma,
+        use_bbands=use_bbands,
+        use_strict_logic=use_strict_logic
+    )
+    if buy_signal:
+        return buy_signal
+
+    # --- SELL: legacy logic ---
+    sell_conditions = [
+        rsi > 65 and rsi < prev_rsi,
+        macd < macd_signal,
+        close < ema
+    ]
+    if use_sma and sma is not None:
+        sell_conditions.append(close < sma)
+    if use_bbands and bb_upper is not None:
+        sell_conditions.append(close > bb_upper)
+
+    sell_passed = sum(bool(x) for x in sell_conditions)
+    logger.info(f"🧪 SELL conditions matched: {sell_passed}/{len(sell_conditions)}")
+
+    if sell_passed >= 3:
+        logger.info("✅ SELL signal triggered")
+        return "SELL"
+
+    logger.info("❌ No signal triggered.")
+    return None
