@@ -10,14 +10,14 @@ if not logger.handlers:
     logger.addHandler(_handler)
 
 # --- Auth ---
-ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "eyJ0eXAiOiJKV1QiLCJrZXlfaWQiOiJza192MS4wIiwiYWxnIjoiSFMyNTYifQ.eyJzdWIiOiIyUUM5M1YiLCJqdGkiOiI2OTQyMmM4MzgzMWQ0ZjA5NzIxZWIxMDIiLCJpc011bHRpQ2xpZW50IjpmYWxzZSwiaXNQbHVzUGxhbiI6dHJ1ZSwiaWF0IjoxNzY1OTQ0NDUxLCJpc3MiOiJ1ZGFwaS1nYXRld2F5LXNlcnZpY2UiLCJleHAiOjE3NjYwMDg4MDB9.yp8GIgbXF7HQUOuXi7cl8uOba-y-_CyKPn49rMOTJY0")
+ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "eyJ0eXAiOiJKV1QiLCJrZXlfaWQiOiJza192MS4wIiwiYWxnIjoiSFMyNTYifQ.eyJzdWIiOiIyUUM5M1YiLCJqdGkiOiI2OTQ0ZDI5YWQzOWY0NTBlZWJmOTkyODgiLCJpc011bHRpQ2xpZW50IjpmYWxzZSwiaXNQbHVzUGxhbiI6dHJ1ZSwiaWF0IjoxNzY2MTE4MDQyLCJpc3MiOiJ1ZGFwaS1nYXRld2F5LXNlcnZpY2UiLCJleHAiOjE3NjYxODE2MDB9.rL4SfZ0XViVeuIQBNnpFsR1QMr9jCw1CmPNBGDceucM")
 API_KEY = os.getenv("API_KEY", "cff134c4-1a71-4afa-a14e-3fb24f6e92c2")
 MOCK_TRADING = os.getenv("MOCK_TRADING", "True").lower() == "true"  # flip to False for live
 
 # --- Risk & capital ---
-MAX_PRICE = 500
+MAX_PRICE = 1500
 PER_TRADE_CAPITAL = 41000
-MAX_TOTAL_CAPITAL = 410000
+MAX_TOTAL_CAPITAL = 820000
 LOT_SIZE = 1
 
 # --- Market time ---
@@ -95,3 +95,19 @@ HTTP_RETRY_BACKOFF = 0.75  # seconds
 
 # --- Log active profile ---
 logger.info(f"🚀 Trading bot running in {RISK_MODE} mode")
+
+
+# Add these to your config.py file:
+
+# Enhanced Buy Signal Features
+ENHANCED_BUY_FEATURES = True  # Enable/disable enhanced buy signals
+USE_VOLUME_CONFIRMATION = True  # Use volume confirmation for buy signals
+USE_RSI_DIVERGENCE = True  # Use RSI divergence detection
+MIN_VOLUME_SPIKE = 1.5  # Minimum volume spike multiplier
+RSI_BULLISH_DIVERGENCE_LOOKBACK = 14  # Lookback period for RSI divergence
+
+# Staggered Exit Configuration
+USE_STAGGERED_EXIT = True  # Master switch for staggered exit
+STAGGERED_EXIT_ENABLED = True  # Enable staggered exit strategy
+STAGGERED_EXIT_LEVEL1_PCT = -2.0  # First exit at -2% loss
+STAGGERED_EXIT_LEVEL2_PCT = -1.0  # Second exit at -1% loss (if price recovers)

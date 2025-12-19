@@ -1,7 +1,7 @@
 # trade_executor.py
 
 import sqlite3
-from datetime import datetime
+from datetime import datetime, time
 import time as _t
 import requests
 
@@ -13,6 +13,9 @@ from config import (
     HTTP_RETRY_ATTEMPTS,
     HTTP_RETRY_BACKOFF,
     ACCESS_TOKEN,
+    # NEW: Add configuration for staggered exit
+    USE_STAGGERED_EXIT,
+    STAGGERED_EXIT_ENABLED,
 )
 from logger import get_open_holdings1, log_trade
 from order_manager import place_order
@@ -24,16 +27,12 @@ from exit_conditions import (
     condition_1_breakeven,
     condition_2_tiered_trail,
     condition_3_adaptive_floor,
+    condition_4_staggered_exit,  # NEW: Import staggered exit condition
 )
 from risk_manager import check_escalating_exit
 from analytics import estimate_expected_move, calculate_atr
 
 BASE_URL = "https://api.upstox.com/v2"
-#HEADERS = {
-#    "Authorization": f"Bearer {ACCESS_TOKEN}",
-#    "Content-Type": "application/json",
-#    "Accept": "application/json"
-#}
 HEADERS = {
     "Authorization": f"Bearer {ACCESS_TOKEN}",
     "Accept": "application/json"
@@ -194,6 +193,38 @@ def _ensure_ref_price(action, entry_price, ltp, ref_price):
         return ltp
     return ref_price
 
+# NEW: Function to check if position is in loss
+def is_position_in_loss(action, entry_price, ltp, per_share_cost=0):
+    """
+    Check if position is in loss (including brokerage)
+    Returns: True if in loss, False if in profit or breakeven
+    """
+    if ltp is None or entry_price is None:
+        return False
+    
+    effective_cost = entry_price + per_share_cost if action == 'BUY' else entry_price - per_share_cost
+    
+    if action == 'BUY':
+        return ltp < effective_cost
+    else:  # SELL
+        return ltp > effective_cost
+
+# NEW: Function to check if should wait until 2 PM
+def should_wait_until_2pm(action, entry_price, ltp, per_share_cost, entry_time=None):
+    """
+    Check if we should wait until 2 PM before exiting a loss position
+    """
+    # Check if position is in loss
+    if not is_position_in_loss(action, entry_price, ltp, per_share_cost):
+        return False
+    
+    # Get current time
+    current_time = datetime.now().time()
+    
+    # Check if it's before 2 PM
+    two_pm = time(14, 0)  # 2:00 PM
+    return current_time < two_pm
+
 def execute_buy(configuration, instrument_token, ltp, df_ind, open_positions_all, max_price,
                 per_trade_capital, max_total_capital):
     from market_time import is_before_930am, is_after_3pm
@@ -254,8 +285,31 @@ def execute_exit(configuration, instrument_token, action, entry_price, quantity,
             "TRAIL_THRESHOLDS_PS": [1.0, 2.0, 3.0],
             "ADAPTIVE_FLOOR_STEP_PS": 0.75,
             "ATR_STOP_MULTIPLIER": 1.0,
+            "USE_STAGGERED_EXIT": STAGGERED_EXIT_ENABLED,  # NEW: Use config
         }
 
+    # NEW: Calculate per share cost early for loss check
+    try:
+        _, per_share_cost = compute_round_trip_charges(
+            instrument_token, int(quantity), product, buy_price=entry_price, sell_price=ltp
+        )
+    except Exception as e:
+        logger.warning(f"⚠️ charges fallback {instrument_token}: {e}")
+        _, per_share_cost = (BROKERAGE_FALLBACK_TOTAL, BROKERAGE_FALLBACK_TOTAL / max(int(quantity or 0), 1))
+
+    # NEW: Check if position is in loss and should wait until 2 PM
+    if should_wait_until_2pm(action, entry_price, ltp, per_share_cost):
+        current_time = datetime.now().time()
+        two_pm = time(14, 0)
+        logger.info(f"⏳ Position in loss, waiting until 2 PM before exit. Current time: {current_time}")
+        
+        # Check if it's after 2 PM
+        if current_time >= two_pm:
+            logger.info(f"✅ It's after 2 PM, proceeding with exit checks")
+        else:
+            logger.info(f"⏰ Still before 2 PM ({current_time}), skipping exit for now")
+            return False
+    
     # Ref price monotonic update
     ref_price = _ensure_ref_price(action, entry_price, ltp, ref_price)
     update_peak_price(instrument_token, ref_price)
@@ -275,14 +329,6 @@ def execute_exit(configuration, instrument_token, action, entry_price, quantity,
     except Exception as e:
         logger.error(f"❌ holdings LTP/peak update failed {instrument_token}: {e}")
 
-    try:
-        _, per_share_cost = compute_round_trip_charges(
-            instrument_token, int(quantity), product, buy_price=entry_price, sell_price=ltp
-        )
-    except Exception as e:
-        logger.warning(f"⚠️ charges fallback {instrument_token}: {e}")
-        _, per_share_cost = (BROKERAGE_FALLBACK_TOTAL, BROKERAGE_FALLBACK_TOTAL / max(int(quantity or 0), 1))
-
     buy_total = sum(getattr(l, "quantity", 0) for l in (buy_depth or [])[:3]) if buy_depth else 0
     sell_total = sum(getattr(l, "quantity", 0) for l in (sell_depth or [])[:3]) if sell_depth else 0
     logger.info(f"📊 depth {instrument_token}: buy_top3={buy_total}, sell_top3={sell_total}, best_bid={best_bid}, best_ask={best_ask}")
@@ -295,14 +341,24 @@ def execute_exit(configuration, instrument_token, action, entry_price, quantity,
     exit_signal, exit_reason = None, None
     effective_cost = (entry_price or 0.0) + (per_share_cost or 0.0)
 
+    # NEW: Staggered Exit Condition (works alongside others)
+    if profile.get("USE_STAGGERED_EXIT", STAGGERED_EXIT_ENABLED):
+        sigS, rS = condition_4_staggered_exit(
+            action, entry_price, ltp, quantity, per_share_cost
+        )
+        logger.info(f"🎯 staggered_exit {instrument_token}: signal={sigS}, reason={rS}")
+        if sigS:
+            exit_signal, exit_reason = sigS, rS
+
     # 1. Loss Guard
-    sigL, rL = loss_guard(
-        action, entry_price, ltp, quantity, atr_val, per_share_cost,
-        profile["LOSS_GUARD_FULL_MULT"], profile["LOSS_GUARD_PARTIAL_MULT"], profile["LOSS_GUARD_ADAPTIVE_MULT"]
-    )
-    logger.info(f"🛡️ loss_guard {instrument_token}: signal={sigL}, reason={rL}")
-    if sigL:
-        exit_signal, exit_reason = sigL, rL
+    if exit_signal is None:
+        sigL, rL = loss_guard(
+            action, entry_price, ltp, quantity, atr_val, per_share_cost,
+            profile["LOSS_GUARD_FULL_MULT"], profile["LOSS_GUARD_PARTIAL_MULT"], profile["LOSS_GUARD_ADAPTIVE_MULT"]
+        )
+        logger.info(f"🛡️ loss_guard {instrument_token}: signal={sigL}, reason={rL}")
+        if sigL:
+            exit_signal, exit_reason = sigL, rL
 
     # 2. Profit Guard
     if exit_signal is None and ltp is not None and (

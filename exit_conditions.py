@@ -3,6 +3,11 @@
 from config import (
     logger, BROKERAGE_FALLBACK_TOTAL, TICK_SIZE,
     IMBALANCE_BULL, IMBALANCE_BEAR, IMBALANCE_STEP_PS,
+    # NEW: Add staggered exit configuration
+    USE_STAGGERED_EXIT,
+    STAGGERED_EXIT_ENABLED,
+    STAGGERED_EXIT_LEVEL1_PCT,  # Default: -2%
+    STAGGERED_EXIT_LEVEL2_PCT,  # Default: -1%
 )
 
 def align_tick(x, tick=TICK_SIZE):
@@ -43,6 +48,50 @@ def loss_guard(action, entry_price, ltp, quantity, atr_value, per_share_cost,
         return 'EXIT_PARTIAL', f"Loss {loss_ps:.2f} ≥ {partial_mult} ATR"
     elif loss_ps >= adaptive_mult * atr_value:
         return 'EXIT_ADAPTIVE', f"Loss {loss_ps:.2f} ≥ {adaptive_mult} ATR"
+    return None, None
+
+# NEW: Staggered Exit Condition for adaptive parroving
+def condition_4_staggered_exit(action, entry_price, ltp, quantity, per_share_cost,
+                               level1_pct=STAGGERED_EXIT_LEVEL1_PCT,
+                               level2_pct=STAGGERED_EXIT_LEVEL2_PCT):
+    """
+    Adaptive parroving exit strategy:
+    1. First exit at level1_pct below entry (e.g., -2%)
+    2. Second exit at level2_pct below entry (e.g., -1%)
+    
+    Only triggers for loss positions.
+    """
+    if not STAGGERED_EXIT_ENABLED:
+        return None, None
+    
+    if ltp is None or entry_price is None:
+        return None, None
+    
+    # Calculate effective cost (entry + brokerage)
+    effective_cost = entry_price + per_share_cost if action == 'BUY' else entry_price - per_share_cost
+    
+    # Only apply to loss positions
+    if action == 'BUY' and ltp >= effective_cost:
+        return None, None
+    if action == 'SELL' and ltp <= effective_cost:
+        return None, None
+    
+    # Calculate loss percentage
+    if action == 'BUY':
+        loss_pct = (entry_price - ltp) / entry_price * 100
+    else:  # SELL
+        loss_pct = (ltp - entry_price) / entry_price * 100
+    
+    logger.debug(f"📊 Staggered exit check: loss={loss_pct:.2f}%, level1={level1_pct}%, level2={level2_pct}%")
+    
+    # Check for level 2 exit (closer to entry, e.g., -1%)
+    if loss_pct <= level2_pct:
+        return 'STAGGERED_EXIT_L2', f"Loss reduced to {loss_pct:.2f}% ≤ {level2_pct}% (adaptive parroving)"
+    
+    # Check for level 1 exit (further from entry, e.g., -2%)
+    elif loss_pct <= level1_pct:
+        return 'STAGGERED_EXIT_L1', f"Loss at {loss_pct:.2f}% ≤ {level1_pct}% (adaptive parroving)"
+    
     return None, None
 
 def condition_0_stop_loss(action, entry_price, ltp, quantity, slippage_pct, atr_value, per_share_cost=None):

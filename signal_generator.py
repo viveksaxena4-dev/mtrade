@@ -1,10 +1,18 @@
-#sinal_generator.py
+# signal_generator.py
 
 import logging
 import pandas as pd
+import numpy as np
 
 logger = logging.getLogger("signals")
 logger.setLevel(logging.INFO)
+
+# --- NEW: Enhanced buy signal parameters ---
+ENHANCED_BUY_FEATURES = True  # Set to False to disable enhanced features
+USE_VOLUME_CONFIRMATION = True
+USE_RSI_DIVERGENCE = True
+MIN_VOLUME_SPIKE = 1.5  # 50% above average volume
+RSI_BULLISH_DIVERGENCE_LOOKBACK = 14
 
 # --- Adaptive BUY helper ---
 def evaluate_buy_signal(latest, prev, df, time_now, use_sma=True, use_bbands=True, use_strict_logic=True):
@@ -23,6 +31,8 @@ def evaluate_buy_signal(latest, prev, df, time_now, use_sma=True, use_bbands=Tru
     bb_lower = latest.get('bb_lower') or latest.get('BB_lower')
     atr = latest.get('atr') or latest.get('ATR')
     adx = latest.get('adx') or latest.get('ADX')
+    volume = latest.get('volume') or latest.get('Volume')
+    prev_volume = prev.get('volume') or prev.get('Volume')
 
     # --- Adaptive RSI threshold based on regime ---
     rsi_threshold = 40 if (adx is not None and adx > 25) else 30
@@ -32,6 +42,12 @@ def evaluate_buy_signal(latest, prev, df, time_now, use_sma=True, use_bbands=Tru
         if rsi > rsi_threshold and rsi > prev_rsi:
             score += 2
             reasons.append("RSI rising above regime threshold")
+
+    # --- NEW: RSI Bullish Divergence Detection ---
+    if USE_RSI_DIVERGENCE and rsi is not None and 'close' in df.columns and 'rsi' in df.columns:
+        if detect_bullish_rsi_divergence(df, RSI_BULLISH_DIVERGENCE_LOOKBACK):
+            score += 2
+            reasons.append("RSI bullish divergence detected")
 
     # --- MACD confirmation ---
     if macd is not None and macd_signal is not None:
@@ -49,6 +65,20 @@ def evaluate_buy_signal(latest, prev, df, time_now, use_sma=True, use_bbands=Tru
         if close > prev_close:
             score += 1
             reasons.append("Bullish candle (close > prev close)")
+
+    # --- NEW: Volume Confirmation ---
+    if USE_VOLUME_CONFIRMATION and volume is not None and prev_volume is not None:
+        # Check for volume spike
+        if len(df) > 20 and 'volume' in df.columns:
+            avg_volume = df['volume'].rolling(20).mean().iloc[-2]
+            if volume > avg_volume * MIN_VOLUME_SPIKE:
+                score += 1
+                reasons.append(f"Volume spike ({volume/avg_volume:.1f}x average)")
+        
+        # Check for increasing volume on up move
+        if close > prev_close and volume > prev_volume * 1.2:
+            score += 1
+            reasons.append("Volume increasing on up move")
 
     # --- Trend filters ---
     if ema is not None and close is not None and close > ema:
@@ -72,6 +102,14 @@ def evaluate_buy_signal(latest, prev, df, time_now, use_sma=True, use_bbands=Tru
             score += 1
             reasons.append("ATR within normal range")
 
+    # --- NEW: Momentum Check ---
+    if ENHANCED_BUY_FEATURES and len(df) > 5:
+        # Check if price is making higher lows
+        recent_lows = df['close'].rolling(5).min().iloc[-5:]
+        if len(recent_lows) >= 3 and all(recent_lows[i] > recent_lows[i-1] for i in range(1, len(recent_lows))):
+            score += 1
+            reasons.append("Higher lows pattern")
+
     # --- Adaptive threshold (time-of-day + strict mode) ---
     required = 4 if use_strict_logic else 3
     if time_now < pd.to_datetime("10:30").time():
@@ -82,6 +120,40 @@ def evaluate_buy_signal(latest, prev, df, time_now, use_sma=True, use_bbands=Tru
         logger.info("✅ BUY signal triggered")
         return "BUY"
     return None
+
+
+# --- NEW: Bullish RSI Divergence Detection ---
+def detect_bullish_rsi_divergence(df, lookback=14):
+    """
+    Detect bullish RSI divergence (price makes lower low, RSI makes higher low)
+    """
+    if len(df) < lookback + 5:
+        return False
+    
+    # Get recent data
+    recent_df = df.tail(lookback + 5).copy()
+    
+    # Find price lows and corresponding RSI values
+    price_lows = []
+    rsi_at_lows = []
+    
+    for i in range(3, len(recent_df) - 2):
+        if (recent_df['close'].iloc[i] < recent_df['close'].iloc[i-1] and
+            recent_df['close'].iloc[i] < recent_df['close'].iloc[i-2] and
+            recent_df['close'].iloc[i] < recent_df['close'].iloc[i+1] and
+            recent_df['close'].iloc[i] < recent_df['close'].iloc[i+2]):
+            
+            price_lows.append(recent_df['close'].iloc[i])
+            rsi_at_lows.append(recent_df['rsi'].iloc[i])
+    
+    # Check for divergence (at least 2 lows to compare)
+    if len(price_lows) >= 2:
+        # Latest low should be lower price but higher RSI
+        if (price_lows[-1] < price_lows[-2] and  # Price making lower low
+            rsi_at_lows[-1] > rsi_at_lows[-2]):  # RSI making higher low
+            return True
+    
+    return False
 
 
 # --- Legacy + Adaptive Signal Generator ---
